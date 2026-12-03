@@ -12,8 +12,10 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Collections.Generic;
 using System.Management;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -117,10 +119,73 @@ namespace ModelMonitorTray
 
         private void ExitApp()
         {
+            CloseAppWindows();      // 先优雅关闭应用窗口(避免「意外关闭,恢复页面?」提示)
             StopService();          // 退出 = 停止服务,避免幽灵服务
             _icon.Visible = false;
             _icon.Dispose();
             Application.Exit();
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        // 优雅关闭本应用的 Edge 窗口(仅限 AppProfile 实例,绝不触碰用户日常浏览器),
+        // 让 Edge 正常走关闭流程,下次打开不会弹「意外关闭,是否恢复页面」
+        private void CloseAppWindows()
+        {
+            PostCloseToAppWindows();
+            var deadline = DateTime.UtcNow.AddSeconds(6);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (!AnyAppEdgeAlive()) return;
+                Thread.Sleep(300);
+            }
+            KillAppEdgeLeftovers(); // 优雅关闭超时才强杀残留
+        }
+
+        private static void PostCloseToAppWindows()
+        {
+            foreach (var pid in AppEdgePids())
+            {
+                IntPtr hWnd = IntPtr.Zero;
+                try { hWnd = Process.GetProcessById(pid).MainWindowHandle; } catch { }
+                if (hWnd != IntPtr.Zero)
+                    PostMessage(hWnd, 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+
+        private static void KillAppEdgeLeftovers()
+        {
+            foreach (var pid in AppEdgePids())
+                RunHidden("taskkill", "/PID " + pid + " /T /F");
+        }
+
+        private static bool AnyAppEdgeAlive()
+        {
+            return AppEdgePids().Count > 0;
+        }
+
+        // AppProfile 实例的 msedge 进程 PID 列表(按命令行过滤,主浏览器不受影响)
+        private static List<int> AppEdgePids()
+        {
+            var result = new List<int>();
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(
+                    "SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name = 'msedge.exe'"))
+                {
+                    foreach (var o in searcher.Get())
+                    {
+                        var cl = (o["CommandLine"] as string) ?? "";
+                        if (cl.IndexOf("AppProfile", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        int pid;
+                        if (int.TryParse(Convert.ToString(o["ProcessId"]), out pid) && pid != 0)
+                            result.Add(pid);
+                    }
+                }
+            }
+            catch { }
+            return result;
         }
 
         private void RefreshMenu()
