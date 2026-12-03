@@ -133,5 +133,5 @@ Write-Host "[install] 已创建桌面快捷方式 $lnkPath"
 
 Write-Host ''
 Write-Host '[install] 安装完成。日常使用:双击桌面 ModelMonitor 图标;' -ForegroundColor Green
-Write-Host '[install] 改前端代码后:先 start-app.bat rebuild,再托盘「打开界面」。' -ForegroundColor Green
+Write-Host '[install] 改前端代码后:先 npm run build,再托盘「打开界面」。' -ForegroundColor Green
 exit 0
