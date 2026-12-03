@@ -1,0 +1,374 @@
+// ============================================================
+//  ModelMonitor 托盘中枢
+//  - 单实例(Mutex):重复启动只重开界面窗口
+//  - 拉起/停止后台服务:node apps/server/src/index.mjs(隐藏窗口,日志到 data/app-server.log)
+//  - 服务识别/收养:netstat 找 3000 端口属主 + WMI 校验命令行(node.exe + index.mjs)
+//  - 界面:Edge/Chrome --app 应用模式窗口(独立 profile),兜底默认浏览器
+//  编译(见 scripts/install-app.ps1):
+//    csc /target:winexe /out:scripts\bin\ModelMonitorTray.exe
+//        /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Management.dll
+// ============================================================
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Management;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace ModelMonitorTray
+{
+    internal static class Program
+    {
+        [STAThread]
+        private static void Main()
+        {
+            bool createdNew;
+            using (var mutex = new Mutex(true, @"Local\ModelMonitorTray", out createdNew))
+            {
+                if (!createdNew)
+                {
+                    // 已有托盘在跑:只重开界面,不第二个实例
+                    TrayApp.OpenUi();
+                    return;
+                }
+                Application.EnableVisualStyles();
+                Application.Run(new TrayApp());
+            }
+        }
+    }
+
+    internal class TrayApp : ApplicationContext
+    {
+        private const int Port = 3000;
+        private static readonly string ExeDir =
+            Path.GetDirectoryName(Application.ExecutablePath);
+        private static readonly string Root =
+            Path.GetFullPath(Path.Combine(ExeDir, "..", "..")); // scripts\bin 的上两级
+
+        private readonly NotifyIcon _icon;
+        private readonly ToolStripMenuItem _miToggle;
+        private readonly System.Windows.Forms.Timer _watch; // 服务存活监视
+        private readonly System.Windows.Forms.Timer _boot;  // 启动引导(等消息循环起来)
+        private readonly object _logLock = new object();
+        private Process _server;
+
+        public TrayApp()
+        {
+            Directory.CreateDirectory(Path.Combine(Root, "data"));
+
+            var menu = new ContextMenuStrip();
+            _miToggle = new ToolStripMenuItem("启动服务", null,
+                (s, e) => ToggleService());
+            var miOpen = new ToolStripMenuItem("打开界面", null,
+                (s, e) => OpenUi());
+            var miExit = new ToolStripMenuItem("退出", null,
+                (s, e) => ExitApp());
+            menu.Items.AddRange(new ToolStripItem[] { miOpen, _miToggle, new ToolStripSeparator(), miExit });
+
+            _icon = new NotifyIcon
+            {
+                Icon = LoadIcon(),
+                Text = "ModelMonitor 监控台",
+                ContextMenuStrip = menu,
+                Visible = true
+            };
+            _icon.DoubleClick += (s, e) => OpenUi();
+
+            _watch = new System.Windows.Forms.Timer { Interval = 3000 };
+            _watch.Tick += WatchTick;
+            _watch.Start();
+
+            _boot = new System.Windows.Forms.Timer { Interval = 400 };
+            _boot.Tick += BootTick;
+            _boot.Start();
+        }
+
+        // ---- 启动引导:确保服务在跑,再开界面 ----
+        private void BootTick(object sender, EventArgs e)
+        {
+            _boot.Stop();
+            if (StartService()) OpenUi();
+        }
+
+        // ---- 服务监视:意外退出弹气泡,菜单文案跟随状态 ----
+        private void WatchTick(object sender, EventArgs e)
+        {
+            if (_server != null && _server.HasExited)
+            {
+                var p = _server;
+                _server = null;
+                try { AppendLog("---- 服务进程退出 code=" + p.ExitCode + " ----"); }
+                catch { }
+                Warn("服务已退出", "后台服务进程意外结束,可从托盘菜单重新启动。");
+            }
+            RefreshMenu();
+        }
+
+        // ---- 菜单 ----
+        private void ToggleService()
+        {
+            if (IsServiceRunning()) StopService();
+            else StartService();
+        }
+
+        private void ExitApp()
+        {
+            StopService();          // 退出 = 停止服务,避免幽灵服务
+            _icon.Visible = false;
+            _icon.Dispose();
+            Application.Exit();
+        }
+
+        private void RefreshMenu()
+        {
+            _miToggle.Text = IsServiceRunning() ? "停止服务" : "启动服务";
+        }
+
+        // ---- 服务生命周期 ----
+        // 返回 true = 调用后服务处于运行状态(已在跑/收养/新拉起成功)
+        private bool StartService()
+        {
+            if (IsServiceRunning()) { RefreshMenu(); return true; }
+
+            // 依赖自检:托盘不做安装工作
+            if (!File.Exists(Path.Combine(Root, @"apps\web\dist\index.html")) ||
+                !File.Exists(Path.Combine(Root, @"apps\server\src\index.mjs")))
+            {
+                Warn("尚未安装", "缺少构建产物,请先运行根目录 install-app.bat 完成安装。");
+                return false;
+            }
+
+            var owner = FindPortOwnerPid();
+            if (owner != 0)
+            {
+                Process ownerProc = null;
+                try { ownerProc = Process.GetProcessById(owner); } catch { }
+                if (!IsOurServer(ownerProc))
+                {
+                    Warn("端口被占用", "端口 3000 被其他程序占用(PID=" + owner + "),本次不启动、不误杀。");
+                    return false;
+                }
+                // 自己人已在跑(如由 start-app.bat 启动):收养即可
+                AppendLog("---- 收养已运行的服务 PID=" + owner + " ----");
+                RefreshMenu();
+                return true;
+            }
+
+            var psi = new ProcessStartInfo("node", @"apps\server\src\index.mjs")
+            {
+                WorkingDirectory = Root,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            try { _server = Process.Start(psi); }
+            catch (Exception ex)
+            {
+                Warn("启动失败", "node 启动出错:" + ex.Message);
+                return false;
+            }
+            _server.OutputDataReceived += (s, e) => AppendLog(e.Data);
+            _server.ErrorDataReceived += (s, e) => AppendLog(e.Data);
+            _server.BeginOutputReadLine();
+            _server.BeginErrorReadLine();
+            AppendLog("---- 服务启动 PID=" + _server.Id + " ----");
+
+            // 等端口就绪(最多 30 秒)
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while (DateTime.UtcNow < deadline && FindPortOwnerPid() == 0)
+                Thread.Sleep(200);
+            if (FindPortOwnerPid() == 0)
+            {
+                Warn("启动超时", "30 秒内端口未就绪,详见 data\\app-server.log。");
+                return false;
+            }
+            RefreshMenu();
+            return true;
+        }
+
+        private void StopService()
+        {
+            var pid = FindPortOwnerPid();
+            if (pid == 0) { RefreshMenu(); return; }
+
+            Process p = null;
+            try { p = Process.GetProcessById(pid); } catch { }
+            if (p == null || !IsOurServer(p))
+            {
+                if (p != null)
+                    Warn("未停止", "端口 3000 由其他程序占用(PID=" + pid + "),不执行停止。");
+                return;
+            }
+            RunHidden("taskkill", "/PID " + pid + " /T /F");
+            var deadline = DateTime.UtcNow.AddSeconds(8);
+            while (DateTime.UtcNow < deadline && FindPortOwnerPid() != 0)
+                Thread.Sleep(200);
+            if (_server != null) { try { _server.Dispose(); } catch { } _server = null; }
+            AppendLog("---- 服务已停止 ----");
+            RefreshMenu();
+        }
+
+        private bool IsServiceRunning()
+        {
+            var pid = FindPortOwnerPid();
+            if (pid == 0) return false;
+            Process p = null;
+            try { p = Process.GetProcessById(pid); } catch { }
+            return IsOurServer(p);
+        }
+
+        // ---- 端口属主:netstat -ano 找 LISTENING :3000 ----
+        private static int FindPortOwnerPid()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("netstat", "-ano -p tcp")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true
+                };
+                string output;
+                using (var p = Process.Start(psi))
+                {
+                    output = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(3000);
+                }
+                foreach (var raw in output.Split('\n'))
+                {
+                    var parts = raw.Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length < 5 || parts[3] != "LISTENING") continue;
+                    if (!parts[1].EndsWith(":" + Port)) continue;
+                    int pid;
+                    if (int.TryParse(parts[4], out pid) && pid != 0) return pid;
+                }
+            }
+            catch { }
+            return 0;
+        }
+
+        // ---- 服务身份:node.exe 且命令行含 server + index.mjs(与 start-app.ps1 判据一致)----
+        private static bool IsOurServer(Process p)
+        {
+            if (p == null || p.ProcessName != "node") return false;
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher(
+                    "SELECT CommandLine FROM Win32_Process WHERE ProcessId = " + p.Id))
+                {
+                    foreach (var o in searcher.Get())
+                    {
+                        var cl = (o["CommandLine"] as string) ?? "";
+                        return cl.Contains("index.mjs") && cl.Contains("server");
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static void RunHidden(string fileName, string args)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(fileName, args)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }).WaitForExit(5000);
+            }
+            catch { }
+        }
+
+        // ---- 界面窗口 ----
+        public static void OpenUi()
+        {
+            var url = "http://127.0.0.1:" + Port + "/";
+            var browser = FindEdgeOrChrome();
+            if (browser != null)
+            {
+                var profile = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "ModelMonitor", "AppProfile");
+                try
+                {
+                    Process.Start(new ProcessStartInfo(browser,
+                        "--app=" + url + " --user-data-dir=\"" + profile + "\" --no-first-run")
+                    { UseShellExecute = true });
+                    return;
+                }
+                catch { }
+            }
+            // 兜底:系统默认浏览器普通标签页
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch { }
+        }
+
+        private static string FindEdgeOrChrome()
+        {
+            string[] regKeys =
+            {
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe",
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"
+            };
+            foreach (var key in regKeys)
+                foreach (var hive in new[] { Registry.LocalMachine, Registry.CurrentUser })
+                    try
+                    {
+                        using (var k = hive.OpenSubKey(key))
+                        {
+                            if (k == null) continue;
+                            var v = k.GetValue(null) as string;
+                            if (!string.IsNullOrEmpty(v) && File.Exists(v)) return v;
+                        }
+                    }
+                    catch { }
+
+            string[] files =
+            {
+                @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                @"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                @"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                @"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
+            };
+            foreach (var f in files)
+                if (File.Exists(f)) return f;
+            return null;
+        }
+
+        // ---- 杂项 ----
+        private void Warn(string title, string text)
+        {
+            _icon.ShowBalloonTip(5000, title, text, ToolTipIcon.Warning);
+        }
+
+        private void AppendLog(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            lock (_logLock)
+            {
+                try
+                {
+                    File.AppendAllText(Path.Combine(Root, "data", "app-server.log"),
+                        line + Environment.NewLine, Encoding.UTF8);
+                }
+                catch { }
+            }
+        }
+
+        private Icon LoadIcon()
+        {
+            try
+            {
+                var p = Path.Combine(ExeDir, "tray.ico");
+                if (File.Exists(p)) return new Icon(p);
+            }
+            catch { }
+            return SystemIcons.Application;
+        }
+    }
+}
