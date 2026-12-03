@@ -26,6 +26,9 @@ namespace ModelMonitorTray
 {
     internal static class Program
     {
+        private const string OpenUiEventName = @"Local\ModelMonitorTray.OpenUi";
+        private static EventWaitHandle _openUiEvent;
+
         [STAThread]
         private static void Main()
         {
@@ -34,13 +37,47 @@ namespace ModelMonitorTray
             {
                 if (!createdNew)
                 {
-                    // 已有托盘在跑:只重开界面,不第二个实例
-                    TrayApp.OpenUi();
+                    // 已有托盘在跑:通知主实例打开界面,不在本进程里直接拉 Edge。
+                    // 关键:第二实例的权限级别取决于启动它的进程(如提权 Explorer 下为 High),
+                    // 若由它启动 Edge,同一 AppProfile 会混入不同完整性级别的实例,
+                    // Edge 就会弹「现有实例正在以提升的权限运行」。统一由主实例启动可根除。
+                    if (!SignalPrimaryOpenUi())
+                        TrayApp.OpenUi(); // 极端竞态兜底(主实例尚未建好命名事件)
                     return;
                 }
+
+                // 主实例:命名事件接收第二实例的「打开界面」请求(必须与 mutex 同权限级)
+                _openUiEvent = new EventWaitHandle(false, EventResetMode.AutoReset, OpenUiEventName);
+                var uiThread = new Thread(() =>
+                {
+                    while (_openUiEvent.WaitOne())
+                        TrayApp.OpenUi();
+                }) { IsBackground = true, Name = "OpenUiSignal" };
+                uiThread.Start();
+
                 Application.EnableVisualStyles();
                 Application.Run(new TrayApp());
             }
+        }
+
+        // 通知已在运行的主实例打开界面;主实例刚拿到 mutex 时事件可能还没创建,留 3 秒重试
+        private static bool SignalPrimaryOpenUi()
+        {
+            for (int i = 0; i < 30; i++)
+            {
+                try
+                {
+                    using (var ev = EventWaitHandle.OpenExisting(OpenUiEventName))
+                    {
+                        ev.Set();
+                        return true;
+                    }
+                }
+                catch (WaitHandleCannotBeOpenedException) { }
+                catch (UnauthorizedAccessException) { }
+                Thread.Sleep(100);
+            }
+            return false;
         }
     }
 
@@ -49,8 +86,37 @@ namespace ModelMonitorTray
         private const int Port = 3000;
         private static readonly string ExeDir =
             Path.GetDirectoryName(Application.ExecutablePath);
-        private static readonly string Root =
-            Path.GetFullPath(Path.Combine(ExeDir, "..", "..")); // scripts\bin 的上两级
+        // 安装版 exe 放在 %LOCALAPPDATA%\ModelMonitor\bin(本地路径),
+        // 避免从 S: 等项目盘启动时被安全策略降权;项目根由 MODELMONITOR_ROOT
+        // 环境变量或 --root 参数传入,开发版仍回退到 exe 的上两级(scripts\bin)
+        private static readonly string Root = ResolveRoot();
+
+        private static string ResolveRoot()
+        {
+            var env = Environment.GetEnvironmentVariable("MODELMONITOR_ROOT");
+            if (!string.IsNullOrEmpty(env) && Directory.Exists(env))
+                return Path.GetFullPath(env);
+
+            var args = Environment.GetCommandLineArgs();
+            for (int i = 0; i + 1 < args.Length; i++)
+                if (args[i] == "--root" && Directory.Exists(args[i + 1]))
+                    return Path.GetFullPath(args[i + 1]);
+
+            // 安装目录旁的 root.txt(安装脚本写入),便于不经快捷方式直接启动
+            var rootFile = Path.Combine(ExeDir, "root.txt");
+            if (File.Exists(rootFile))
+            {
+                try
+                {
+                    var saved = File.ReadAllText(rootFile).Trim();
+                    if (saved.Length > 0 && Directory.Exists(saved))
+                        return Path.GetFullPath(saved);
+                }
+                catch { }
+            }
+
+            return Path.GetFullPath(Path.Combine(ExeDir, "..", ".."));
+        }
 
         private readonly NotifyIcon _icon;
         private readonly ToolStripMenuItem _miToggle;
@@ -63,14 +129,21 @@ namespace ModelMonitorTray
         {
             Directory.CreateDirectory(Path.Combine(Root, "data"));
 
-            // 权限自检:管理员权限运行的 Edge 无法孵化沙箱渲染进程(白屏),
-            // 也会让普通权限的日常浏览器弹「提升的权限」对话框——必须普通权限运行
+            // 权限记录:UAC 关闭的机器上托盘会继承桌面(High)权限,属正常;
+            // --no-sandbox 已保证两种权限级别下都能渲染。关键是同一 AppProfile 的
+            // 所有 Edge 必须由主实例以同一权限级别启动,避免「提升权限实例」对话框。
             var elevated = new WindowsPrincipal(WindowsIdentity.GetCurrent())
                 .IsInRole(WindowsBuiltInRole.Administrator);
             AppendLog("---- 托盘启动,管理员权限=" + (elevated ? "是" : "否") + " ----");
-            if (elevated)
-                Warn("正在以管理员权限运行",
-                    "请改用普通权限启动(不要右键「以管理员身份运行」),否则应用窗口将无法渲染。");
+
+            // 清理上次异常退出残留的应用窗口 Edge(仅 AppProfile 实例,不碰日常浏览器),
+            // 防止旧实例占着 profile 且与主实例权限级别不同
+            var staleEdges = AppEdgePids();
+            if (staleEdges.Count > 0)
+            {
+                AppendLog("---- 清理残留应用窗口 PID=" + string.Join(",", staleEdges) + " ----");
+                KillAppEdgeLeftovers();
+            }
 
             var menu = new ContextMenuStrip();
             _miToggle = new ToolStripMenuItem("启动服务", null,
@@ -372,10 +445,12 @@ namespace ModelMonitorTray
                     "ModelMonitor", "AppProfile");
                 // --no-proxy-server:本地应用窗口不走任何代理,排除系统代理/扩展干扰
                 // --disable-background-networking:掐掉 Edge 后台服务请求,避免受限网络下拖慢首屏
+                // --disable-background-mode:减少关窗后的后台 Edge 驻留,降低旧实例冲突概率
                 // --no-sandbox + --test-type:见 LaunchBrowser 内注释
                 var args = "--app=" + url + " --user-data-dir=\"" + profile + "\"" +
                     " --no-first-run --no-default-browser-check" +
                     " --no-proxy-server --disable-background-networking" +
+                    " --disable-background-mode" +
                     " --no-sandbox --test-type";
                 try
                 {

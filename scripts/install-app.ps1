@@ -75,6 +75,11 @@ New-TrayIcon $iconPath
 Write-Host "[install] 已生成图标 $iconPath"
 
 # ---- 3) csc 编译托盘(源码比产物新或产物缺失时重编)----
+# 更新安装前先停掉正在运行的托盘:释放 exe 文件锁;后台服务由新托盘收养,
+# 残留的应用窗口 Edge 会在新托盘启动时清理
+Get-Process ModelMonitorTray -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep -Milliseconds 500
+
 $csc = @(
     "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
     "$env:WINDIR\Microsoft.NET\Framework\v4.0.30319\csc.exe"
@@ -94,15 +99,33 @@ if ($needBuild) {
     Write-Host '[install] 托盘程序已是最新,跳过编译。'
 }
 
-# ---- 4) 桌面快捷方式 ----
-# 目标用隐藏的 PowerShell 中转拉起托盘 exe:SmartScreen 只检查 Explorer 直接启动的
+# ---- 4) 安装到本地路径 ----
+# 从 S: 等项目盘启动 exe 会被安全策略降权(Low),与桌面(High)不一致;
+# 同一 AppProfile 混用不同权限级别的 Edge 会弹「现有实例正在以提升的权限运行」。
+# 安装到本地 %LOCALAPPDATA%,并用环境变量传入项目根,保证与桌面同权限级别。
+$installDir = Join-Path $env:LOCALAPPDATA 'ModelMonitor\bin'
+New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+$installedExe = Join-Path $installDir 'ModelMonitorTray.exe'
+$installedIcon = Join-Path $installDir 'tray.ico'
+Copy-Item $exe $installedExe -Force
+Copy-Item $iconPath $installedIcon -Force
+# 记录项目根,托盘在未经快捷方式启动(无环境变量)时也能定位
+[System.IO.File]::WriteAllText((Join-Path $installDir 'root.txt'), $root,
+    (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "[install] 已安装到 $installedExe"
+
+# ---- 5) 桌面快捷方式 ----
+# 目标用隐藏的 PowerShell 中转拉起托盘:SmartScreen 只检查 Explorer 直接启动的
 # 未签名程序,经 PowerShell(微软签名)拉起可避免每次双击都弹「Windows 已保护你的电脑」
 $ws = New-Object -ComObject WScript.Shell
 $lnkPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'ModelMonitor.lnk'
 $lnk = $ws.CreateShortcut($lnkPath)
 $lnk.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$lnk.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command `"Start-Process -FilePath '$exe' -WorkingDirectory '$root'`""
-$lnk.IconLocation = "$iconPath,0"
+$rootPs = $root.Replace("'", "''")
+$exePs = $installedExe.Replace("'", "''")
+$inner = "`$env:MODELMONITOR_ROOT='$rootPs'; Start-Process -FilePath '$exePs' -WorkingDirectory '$rootPs'"
+$lnk.Arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "' + $inner + '"'
+$lnk.IconLocation = "$installedIcon,0"
 $lnk.WorkingDirectory = $root
 $lnk.Description = 'ModelMonitor 监控台(托盘管理服务 + 应用窗口)'
 $lnk.Save()
