@@ -212,6 +212,29 @@ namespace ModelMonitorTray
         [DllImport("user32.dll")]
         private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        private const int SW_RESTORE = 9;
+
+        // 已有应用窗口时恢复并置前(含最小化状态),避免重复开窗/重复拉 Edge
+        private static bool TryActivateAppWindow()
+        {
+            foreach (var pid in AppEdgePids())
+            {
+                IntPtr hWnd = IntPtr.Zero;
+                try { hWnd = Process.GetProcessById(pid).MainWindowHandle; } catch { }
+                if (hWnd == IntPtr.Zero) continue;
+                ShowWindow(hWnd, SW_RESTORE);
+                SetForegroundWindow(hWnd);
+                return true;
+            }
+            return false;
+        }
+
         // 优雅关闭本应用的 Edge 窗口(仅限 AppProfile 实例,绝不触碰用户日常浏览器),
         // 让 Edge 正常走关闭流程,下次打开不会弹「意外关闭,是否恢复页面」
         private void CloseAppWindows()
@@ -436,6 +459,9 @@ namespace ModelMonitorTray
         // ---- 界面窗口 ----
         public static void OpenUi()
         {
+            // 已有应用窗口(可能已最小化)时恢复并置前,不重复拉 Edge
+            if (TryActivateAppWindow()) return;
+
             var url = "http://127.0.0.1:" + Port + "/";
             var browser = FindEdgeOrChrome();
             if (browser != null)
