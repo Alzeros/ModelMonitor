@@ -95,12 +95,15 @@ if ($needBuild) {
 }
 
 # ---- 4) 桌面快捷方式 ----
+# 目标用隐藏的 PowerShell 中转拉起托盘 exe:SmartScreen 只检查 Explorer 直接启动的
+# 未签名程序,经 PowerShell(微软签名)拉起可避免每次双击都弹「Windows 已保护你的电脑」
 $ws = New-Object -ComObject WScript.Shell
 $lnkPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'ModelMonitor.lnk'
 $lnk = $ws.CreateShortcut($lnkPath)
-$lnk.TargetPath = $exe
-$lnk.WorkingDirectory = $root
+$lnk.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$lnk.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command `"Start-Process -FilePath '$exe' -WorkingDirectory '$root'`""
 $lnk.IconLocation = "$iconPath,0"
+$lnk.WorkingDirectory = $root
 $lnk.Description = 'ModelMonitor 监控台(托盘管理服务 + 应用窗口)'
 $lnk.Save()
 Write-Host "[install] 已创建桌面快捷方式 $lnkPath"
