@@ -297,9 +297,12 @@ namespace ModelMonitorTray
                     "ModelMonitor", "AppProfile");
                 // --no-proxy-server:本地应用窗口不走任何代理,排除系统代理/扩展干扰
                 // --disable-background-networking:掐掉 Edge 后台服务请求,避免受限网络下拖慢首屏
+                // --no-sandbox:实测 Edge 由 GUI 无控制台的 .NET 托盘进程拉起时,渲染进程的
+                //   沙箱孵化会被阻断(浏览器/网络层正常但永远白屏,唯一缺失的就是 renderer);
+                //   控制台父进程无此问题。本窗口只加载本地自家服务内容,关沙箱可接受。
                 var args = "--app=" + url + " --user-data-dir=\"" + profile + "\"" +
                     " --no-first-run --no-default-browser-check" +
-                    " --no-proxy-server --disable-background-networking";
+                    " --no-proxy-server --disable-background-networking --no-sandbox";
                 try
                 {
                     LaunchBrowser(browser, args);
@@ -323,7 +326,22 @@ namespace ModelMonitorTray
 
         private static void LaunchBrowser(string exe, string args)
         {
-            var proc = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = true });
+            // 用 CreateProcess 而非 ShellExecuteEx:实测 ShellExecuteEx 从托盘(GUI 无控制台进程)
+            // 发起会让 Edge 以 code=21 立即退出,直接 CreateProcess 不受影响。
+            // 显式接管 std 句柄并记录 stderr:Edge 启动失败的原因(如锁文件拒绝访问)会进日志。
+            var psi = new ProcessStartInfo(exe, args)
+            {
+                UseShellExecute = false,
+                WorkingDirectory = Root,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true
+            };
+            var proc = Process.Start(psi);
+            if (proc == null) return;
+            proc.ErrorDataReceived += (s, e) => AppendLog("edge| " + e.Data);
+            proc.OutputDataReceived += (s, e) => AppendLog("edge| " + e.Data);
+            proc.BeginErrorReadLine();
+            proc.BeginOutputReadLine();
             if (proc == null) return;
             AppendLog("Edge 已启动 PID=" + proc.Id + " args=" + args);
             proc.EnableRaisingEvents = true;
