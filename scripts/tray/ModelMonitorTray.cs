@@ -13,6 +13,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Management;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -52,7 +53,7 @@ namespace ModelMonitorTray
         private readonly ToolStripMenuItem _miToggle;
         private readonly System.Windows.Forms.Timer _watch; // 服务存活监视
         private readonly System.Windows.Forms.Timer _boot;  // 启动引导(等消息循环起来)
-        private readonly object _logLock = new object();
+        private static readonly object _logLock = new object();
         private Process _server;
 
         public TrayApp()
@@ -177,13 +178,13 @@ namespace ModelMonitorTray
             _server.BeginErrorReadLine();
             AppendLog("---- 服务启动 PID=" + _server.Id + " ----");
 
-            // 等端口就绪(最多 30 秒)
+            // 等服务真正可应答(HTTP 200),而非仅端口监听(最多 30 秒)
             var deadline = DateTime.UtcNow.AddSeconds(30);
-            while (DateTime.UtcNow < deadline && FindPortOwnerPid() == 0)
-                Thread.Sleep(200);
-            if (FindPortOwnerPid() == 0)
+            while (DateTime.UtcNow < deadline && !TryHttpGetRoot())
+                Thread.Sleep(250);
+            if (!TryHttpGetRoot())
             {
-                Warn("启动超时", "30 秒内端口未就绪,详见 data\\app-server.log。");
+                Warn("启动超时", "30 秒内服务未就绪,详见 data\\app-server.log。");
                 return false;
             }
             RefreshMenu();
@@ -294,11 +295,23 @@ namespace ModelMonitorTray
                 var profile = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "ModelMonitor", "AppProfile");
+                // --no-proxy-server:本地应用窗口不走任何代理,排除系统代理/扩展干扰
+                // --disable-background-networking:掐掉 Edge 后台服务请求,避免受限网络下拖慢首屏
+                var args = "--app=" + url + " --user-data-dir=\"" + profile + "\"" +
+                    " --no-first-run --no-default-browser-check" +
+                    " --no-proxy-server --disable-background-networking";
                 try
                 {
-                    Process.Start(new ProcessStartInfo(browser,
-                        "--app=" + url + " --user-data-dir=\"" + profile + "\" --no-first-run")
-                    { UseShellExecute = true });
+                    LaunchBrowser(browser, args);
+                    if (WaitForEdgeConnected(10)) return;
+                    // 偶发:Edge 进程在但首屏导航从未连上服务(白屏)。
+                    // 服务本身健康时,把 URL 再投一次——移交现有会话会重新导航,实测可自愈。
+                    if (TryHttpGetRoot())
+                    {
+                        AppendLog("---- 界面首次导航未连上服务,自动重投 URL ----");
+                        LaunchBrowser(browser, args);
+                        WaitForEdgeConnected(6);
+                    }
                     return;
                 }
                 catch { }
@@ -306,6 +319,88 @@ namespace ModelMonitorTray
             // 兜底:系统默认浏览器普通标签页
             try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
             catch { }
+        }
+
+        private static void LaunchBrowser(string exe, string args)
+        {
+            var proc = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = true });
+            if (proc == null) return;
+            AppendLog("Edge 已启动 PID=" + proc.Id + " args=" + args);
+            proc.EnableRaisingEvents = true;
+            proc.Exited += (s, e) =>
+            {
+                try { AppendLog("Edge 进程退出 PID=" + proc.Id + " code=" + proc.ExitCode); }
+                catch { }
+            };
+        }
+
+        // 轮询是否有 ESTABLISHED 连接落在服务端口上(界面真正在取数)
+        private static bool WaitForEdgeConnected(int seconds)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(seconds);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (AnyEstablishedToPort()) return true;
+                Thread.Sleep(300);
+            }
+            return AnyEstablishedToPort();
+        }
+
+        private static bool AnyEstablishedToPort()
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("netstat", "-ano -p tcp")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true
+                };
+                string output;
+                using (var p = Process.Start(psi))
+                {
+                    output = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(3000);
+                }
+                foreach (var raw in output.Split('\n'))
+                {
+                    var parts = raw.Trim().Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length < 4 || parts[3] != "ESTABLISHED") continue;
+                    if (parts[1].EndsWith(":" + Port) || parts[2].EndsWith(":" + Port)) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        // 真实发一次 HTTP GET /,验证服务可应答(而非仅端口监听)
+        private static bool TryHttpGetRoot()
+        {
+            try
+            {
+                using (var client = new TcpClient())
+                {
+                    var ar = client.BeginConnect("127.0.0.1", Port, null, null);
+                    if (!ar.AsyncWaitHandle.WaitOne(800) || !client.Connected)
+                    {
+                        try { client.Close(); } catch { }
+                        return false;
+                    }
+                    client.EndConnect(ar);
+                    using (var s = client.GetStream())
+                    {
+                        var req = Encoding.ASCII.GetBytes("GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+                        s.Write(req, 0, req.Length);
+                        s.ReadTimeout = 1500;
+                        var buf = new byte[256];
+                        int n = s.Read(buf, 0, buf.Length);
+                        if (n <= 0) return false;
+                        var head = Encoding.ASCII.GetString(buf, 0, n);
+                        return head.StartsWith("HTTP/1.1 200") || head.StartsWith("HTTP/1.0 200");
+                    }
+                }
+            }
+            catch { return false; }
         }
 
         private static string FindEdgeOrChrome()
@@ -346,7 +441,7 @@ namespace ModelMonitorTray
             _icon.ShowBalloonTip(5000, title, text, ToolTipIcon.Warning);
         }
 
-        private void AppendLog(string line)
+        private static void AppendLog(string line)
         {
             if (string.IsNullOrEmpty(line)) return;
             lock (_logLock)
