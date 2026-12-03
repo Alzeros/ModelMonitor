@@ -16,6 +16,7 @@ using System.Collections.Generic;
 using System.Management;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
@@ -61,6 +62,15 @@ namespace ModelMonitorTray
         public TrayApp()
         {
             Directory.CreateDirectory(Path.Combine(Root, "data"));
+
+            // 权限自检:管理员权限运行的 Edge 无法孵化沙箱渲染进程(白屏),
+            // 也会让普通权限的日常浏览器弹「提升的权限」对话框——必须普通权限运行
+            var elevated = new WindowsPrincipal(WindowsIdentity.GetCurrent())
+                .IsInRole(WindowsBuiltInRole.Administrator);
+            AppendLog("---- 托盘启动,管理员权限=" + (elevated ? "是" : "否") + " ----");
+            if (elevated)
+                Warn("正在以管理员权限运行",
+                    "请改用普通权限启动(不要右键「以管理员身份运行」),否则应用窗口将无法渲染。");
 
             var menu = new ContextMenuStrip();
             _miToggle = new ToolStripMenuItem("启动服务", null,
@@ -362,12 +372,11 @@ namespace ModelMonitorTray
                     "ModelMonitor", "AppProfile");
                 // --no-proxy-server:本地应用窗口不走任何代理,排除系统代理/扩展干扰
                 // --disable-background-networking:掐掉 Edge 后台服务请求,避免受限网络下拖慢首屏
-                // --no-sandbox:实测 Edge 由 GUI 无控制台的 .NET 托盘进程拉起时,渲染进程的
-                //   沙箱孵化会被阻断(浏览器/网络层正常但永远白屏,唯一缺失的就是 renderer);
-                //   控制台父进程无此问题。本窗口只加载本地自家服务内容,关沙箱可接受。
+                // --no-sandbox + --test-type:见 LaunchBrowser 内注释
                 var args = "--app=" + url + " --user-data-dir=\"" + profile + "\"" +
                     " --no-first-run --no-default-browser-check" +
-                    " --no-proxy-server --disable-background-networking --no-sandbox";
+                    " --no-proxy-server --disable-background-networking" +
+                    " --no-sandbox --test-type";
                 try
                 {
                     LaunchBrowser(browser, args);
@@ -391,9 +400,11 @@ namespace ModelMonitorTray
 
         private static void LaunchBrowser(string exe, string args)
         {
-            // 用 CreateProcess 而非 ShellExecuteEx:实测 ShellExecuteEx 从托盘(GUI 无控制台进程)
-            // 发起会让 Edge 以 code=21 立即退出,直接 CreateProcess 不受影响。
-            // 显式接管 std 句柄并记录 stderr:Edge 启动失败的原因(如锁文件拒绝访问)会进日志。
+            // 直接 CreateProcess 启动 Edge 并接管 std 句柄(stderr 进日志,便于溯源)。
+            // --no-sandbox 是定稿取舍:GUI 无控制台的 .NET 托盘进程作为 Edge 父进程时,
+            // 渲染进程的沙箱孵化会被阻断(浏览器/网络层正常但永远白屏,各权限上下文均可复现,
+            // 控制台父进程无此问题)。本窗口只加载本地自家服务内容,关沙箱可接受;
+            // --test-type 用于压掉「不受支持的命令行标志」警告条。
             var psi = new ProcessStartInfo(exe, args)
             {
                 UseShellExecute = false,
